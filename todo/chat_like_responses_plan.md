@@ -207,6 +207,7 @@ while ($true) {
   Ask $q
 }
 ```
+> Note: this option can be tested with `chat_cli.py` (from the repo root)
 
 **Notes**
 - Each follow-up takes ~20 s (one extra LLM call for the rewrite).
