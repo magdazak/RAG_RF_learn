@@ -113,6 +113,7 @@ Rules:
 - List only keywords that themselves perform the requested action. Never list keywords that merely appear called inside another keyword's body.
 - Always fill in the real file name from the header. Never write the word "file" as a placeholder.
 - If nothing in the context matches, reply only: "No matching keyword found in the context."
+- If the question is about ONE named keyword (its arguments, parameters, purpose, steps), describe it in the Answer using that keyword's own [Arguments], [Documentation] and body lines. If it has no [Arguments] line, say it takes no arguments.
 - ALWAYS reply in exactly this Markdown format, with all three section titles:
 
 **Answer:** one or two sentences.
@@ -144,7 +145,8 @@ def _lexical_name_matches(collection, query_text: str, where, where_document) ->
     distance=None and "match": "lexical".
     """
     words = [w for w in re.findall(r"[a-z0-9_]+", query_text.lower()) if w not in _STOPWORDS]
-    if len(words) < 2:
+    padded_query = " " + " ".join(re.findall(r"[a-z0-9_]+", query_text.lower())) + " "
+    if len(padded_query) < 7:
         return []
 
     hits = []
@@ -161,24 +163,30 @@ def _lexical_name_matches(collection, query_text: str, where, where_document) ->
             if meta.get("type") not in ("keyword", "testcase", "python_keyword"):
                 continue
             name_words = re.findall(r"[a-z0-9_]+", (meta.get("name") or "").lower())
-            if all(any(w in n for n in name_words) for w in words):
-                hits.append((len(name_words), cid, meta))
+            # 1) the whole name appears in the question (e.g. "...needed for 'Stop Net' keyword?")
+            name_norm = " ".join(name_words)
+            phrase = len(name_norm) >= 5 and f" {name_norm} " in padded_query
+            # 2) every meaningful question word is part of the name (needs >= 2 words)
+            all_words = len(words) >= 2 and all(any(w in n for n in name_words) for w in words)
+            if phrase or all_words:
+                hits.append((0 if phrase else 1, len(name_words), cid, meta))
         if len(data["ids"]) < page:
             break
         offset += page
 
-    hits.sort(key=lambda h: h[0])
+    # Exact-name mentions first, then shortest names (= most specific).
+    hits.sort(key=lambda h: (h[0], h[1]))
     hits = hits[:MAX_LEXICAL_HITS]
     if not hits:
         return []
 
     # Chunk texts are fetched only for the few winners, not for the whole collection.
-    fetched = collection.get(ids=[h[1] for h in hits], include=["documents"])
+    fetched = collection.get(ids=[h[2] for h in hits], include=["documents"])
     texts = dict(zip(fetched["ids"], fetched["documents"]))
     return [
         {"id": cid, "text": texts[cid], "heading": m.get("heading", ""), "distance": None,
          "metadata": dict(m), "match": "lexical"}
-        for _, cid, m in hits
+        for _, _, cid, m in hits
     ]
 
 

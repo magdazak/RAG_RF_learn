@@ -148,6 +148,16 @@ LangChain is **not required** as the base for it.
 - Memory itself works; retrieval is the bottleneck.
 - Only the question and answer text are stored - not the sources.
 
+**Fix (2026-12-06): "arguments of 'Stop Net'" returned "No matching keyword found"**
+- Cause: retrieval, not the LLM. The follow-up was rewritten correctly, but the name match needed ALL meaningful
+  words of the question to be in the keyword name ("parameters", "arguments", "needed" broke it), so the `Stop Net`
+  chunk was not in the context.
+- Fix: `_lexical_name_matches` now also matches when the full keyword name appears in the question (exact-name
+  hits rank first). `RF_SYSTEM_PROMPT` got a rule for questions about one named keyword (describe its
+  `[Arguments]` / `[Documentation]`, or say it takes no arguments).
+- Re-tested: "The `Stop Net` keyword takes no arguments." with `Stop Net` in `sources`.
+- Limit: this only helps when the question names the keyword. Vague questions still depend on vector search.
+
 <details>
 <summary>How to test the chat without UI?</summary>
 
