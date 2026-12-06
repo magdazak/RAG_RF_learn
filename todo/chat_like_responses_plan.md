@@ -54,6 +54,8 @@ LangChain is **not required** as the base for it.
   2. Bullet list: `` `Keyword` (`file`) – purpose ``
   3. Related (optional)
 
+---
+
 #### ✅ Step 2 - Clean response model 
 - Return structured sources (`RobotKeywordResult`): `name`, `type`, `source_file`, `args` (list),
   `score`, `snippet` (trimmed text).
@@ -112,17 +114,99 @@ LangChain is **not required** as the base for it.
   score is purely rank-based (top = 1.0), not an absolute confidence.
 - ⏳ Fix 3 (distance metric, `hnsw:space`) not checked yet.
 
-**Next:** Step 4 (chat memory), then Step 3 (streaming), Step 5 as planned; fix 3 and the open item above when convenient.
+**Next:** 
+1. fix the retrieval gap (query expansion) next, 
+2. then Step 3 (streaming) 
+3. then Step 5 (step 4 is implemented) 
+4. fix 3 when convenient.
+
+---
 
 #### Step 3 - Streaming - not started (do after Step 4)
 - `ollama.generate(stream=True)` + FastAPI `StreamingResponse` (SSE or chunked text).
 - Send sources first (or last), then tokens. Biggest improvement in perceived speed.
 
-#### Step 4 - Simple chat memory (~0.5 day)
-- Optional `session_id`; in-memory history of the last N turns (same pattern as the job store,
-with TTL cleanup).
-- Rewrite follow-up questions into standalone queries with one extra LLM call before retrieval.
-Equivalent to LangChain's history-aware retriever in ~30 lines.
+---
+
+#### ✅ Step 4 - Simple chat memory
+- Optional `session_id` on `POST /query` (form) and `POST /query/json`; echoed in the response.
+- `src/api/dependencies.py`: in-memory store, last 6 turns per session, 2 h idle TTL, max 500 sessions.
+- `src/rag/vectorstore.py`: `rewrite_question()` - one extra LLM call (temperature 0) that turns a follow-up into a
+  standalone question; falls back to the original on any failure. Skipped when the session has no history.
+- Response has `rewritten_question` (only set when it differs from the question) for debugging.
+- `DELETE /api/v1/query/session/{session_id}` clears a session.
+- Without `session_id` behaviour is unchanged (stateless).
+
+**Tested** (2 turns, `product_ast`, `project=net`, `type=keyword`): 
+- session is kept, follow-up "and which of them only stops it?" was rewritten to "Which of the keywords only stops Net?", 
+- delete works
+- Costs one extra LLM call per follow-up (~+5-10 s).
+
+**Open:** 
+- the follow-up answer was poor because retrieval for "stops" did not return `Stop Net` (same gap as the
+**open item in 3a**: no synonym/query expansion). 
+- Memory itself works; retrieval is the bottleneck.
+- Only the question and answer text are stored - not the sources.
+
+<details>
+<summary>How to test the chat without UI?</summary>
+
+Reuse the same `session_id` for every turn of one conversation.
+
+**1. Swagger UI (easiest)** - open `http://localhost:8000/docs`, use `POST /api/v1/query/json` and enter the same
+`session_id` in each request body:
+
+```json
+{"question": "What are the keywords to restart Net", "collection_name": "product_ast", "project": "net", "type": "keyword", "session_id": "my-chat"}
+```
+
+Then the follow-up with the same `session_id`:
+
+```json
+{"question": "and which of them only stops it?", "collection_name": "product_ast", "project": "net", "type": "keyword", "session_id": "my-chat"}
+```
+
+Check `rewritten_question` in the response to see what was actually searched.
+
+**2. PowerShell**
+
+```powershell
+$u = 'http://localhost:8000/api/v1/query/json'
+function Ask($q) {
+  $body = @{question=$q; collection_name='product_ast'; project='net'; type='keyword'; session_id='my-chat'} | ConvertTo-Json
+  $r = Invoke-RestMethod -Method Post -Uri $u -ContentType 'application/json' -Body $body -TimeoutSec 180
+  "rewritten: $($r.rewritten_question)"
+  $r.answer
+}
+Ask 'What are the keywords to restart Net'
+Ask 'and which of them only stops it?'
+```
+
+Reset the conversation:
+
+```powershell
+Invoke-RestMethod -Method Delete -Uri 'http://localhost:8000/api/v1/query/session/my-chat'
+```
+
+**3. Terminal chat loop** (reuses `Ask` from option 2; empty line quits)
+
+```powershell
+while ($true) {
+  $q = Read-Host 'You'
+  if (-not $q) { break }
+  Ask $q
+}
+```
+
+**Notes**
+- Each follow-up takes ~20 s (one extra LLM call for the rewrite).
+- The first turn of a session has no rewrite, so `rewritten_question` is null.
+- Sessions are in memory: a server restart clears them, and so does the `DELETE` call.
+- Do not paste real product names into saved logs or docs; mask them first.
+
+</details>
+
+---
 
 #### Step 5 - Chat UI (optional)
 - Small Streamlit or Gradio page calling the API (streaming + sources panel). No LangChain needed.

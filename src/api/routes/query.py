@@ -5,11 +5,11 @@ Query endpoint - exposes the RAG retrieval + generation pipeline via HTTP.
 import logging
 import time
 
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Form, HTTPException
 
-from src.api.dependencies import CHROMA_PERSIST_DIR
+from src.api.dependencies import CHROMA_PERSIST_DIR, add_chat_turn, clear_chat_session, get_chat_history
 from src.api.models import QueryRequest, QueryResponse, SourceInfo
 from src.rag.chunking_robot import PROJECTS
 
@@ -55,19 +55,31 @@ def _run_query(
     type: str,
     contains: str,
     include_text: bool,
+    session_id: Optional[str] = None,
 ) -> QueryResponse:
     """Shared implementation for the form and JSON query endpoints."""
     # Import lazily so the module can be imported without pulling in heavy deps
     # (ollama, embeddings) unless a query is actually made.
-    from src.rag.vectorstore import build_where, build_where_document, query_and_generate
+    from src.rag.vectorstore import (
+        build_where,
+        build_where_document,
+        query_and_generate,
+        rewrite_question,
+    )
 
     start_time = time.time()
     where = build_where(project=project, source_file=source_file, type=type)
     where_document = build_where_document(contains)
 
+    session_id = (session_id or "").strip() or None
+    search_question = question
+    if session_id:
+        # Follow-up handling: make the question standalone before retrieval.
+        search_question = rewrite_question(question, get_chat_history(session_id))
+
     try:
         answer, sources = query_and_generate(
-            query_text=question,
+            query_text=search_question,
             collection_name=collection_name,
             persist_dir=CHROMA_PERSIST_DIR,
             n_results=n_results,
@@ -96,7 +108,12 @@ def _run_query(
             detail=f"Failed to process the query: {exc}",
         ) from exc
 
+    if session_id:
+        add_chat_turn(session_id, question, answer)
+
     return QueryResponse(
+        session_id=session_id,
+        rewritten_question=search_question if search_question != question else None,
         answer=answer,
         sources=[_to_source(s, include_text) for s in sources],
         processing_time=time.time() - start_time,
@@ -119,6 +136,7 @@ async def query(
         default="", examples=[""], description="Only chunks whose text contains this exact (case-sensitive) substring"
     ),
     include_text: bool = Form(default=False, description="Include full chunk text in each source"),
+    session_id: str = Form(default="", examples=[""], description="Optional chat session id for follow-up questions"),
 ) -> QueryResponse:
     """
     Ask a question against a ChromaDB collection and get a generated answer
@@ -128,7 +146,7 @@ async def query(
     """
     return _run_query(
         question, collection_name, n_results, web_search,
-        project, source_file, type, contains, include_text,
+        project, source_file, type, contains, include_text, session_id,
     )
 
 
@@ -138,4 +156,13 @@ async def query_json(body: QueryRequest) -> QueryResponse:
     return _run_query(
         body.question, body.collection_name, body.n_results, body.web_search,
         body.project, body.source_file, body.type, body.contains, body.include_text,
+        body.session_id,
     )
+
+
+@router.delete("/query/session/{session_id}", tags=["Query"])
+async def delete_session(session_id: str) -> dict:
+    """Forget the chat history of a session."""
+    if not clear_chat_session(session_id):
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"session_id": session_id, "deleted": True}

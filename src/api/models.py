@@ -42,10 +42,21 @@ class QueryRequest(BaseModel):
     type: str = ""
     contains: str = ""
     include_text: bool = False
+    session_id: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional chat session id. Reuse it to ask follow-up questions.",
+    )
 
 
 class QueryResponse(BaseModel):
     """Response body containing the generated answer and supporting sources."""
+
+    session_id: Optional[str] = Field(default=None, description="Echo of the chat session id, if used")
+    rewritten_question: Optional[str] = Field(
+        default=None,
+        description="Standalone version of a follow-up question that was used for retrieval (only if it was rewritten)",
+    )
 
     answer: str = Field(..., description="Generated answer (Markdown)")
     sources: List[SourceInfo] = Field(

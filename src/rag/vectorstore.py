@@ -268,6 +268,62 @@ def _fuse_rankings(vector_hits: List[Dict], lexical_hits: List[Dict], n_results:
     return ranked
 
 
+REWRITE_PROMPT = """Rewrite the follow-up question as one standalone question, using the conversation for context.
+Rules:
+- Keep product, keyword and file names exactly as written.
+- If the follow-up is already understandable on its own, return it unchanged.
+- Output ONLY the question, nothing else.
+
+Conversation:
+{history}
+
+Follow-up question: {question}
+
+Standalone question:"""
+
+_HISTORY_ANSWER_CHARS = 400
+_MAX_REWRITE_CHARS = 400
+
+
+def rewrite_question(
+    question: str,
+    history: List[Tuple[str, str]],
+    generation_model: str = DEFAULT_GENERATION_MODEL,
+) -> str:
+    """
+    Turn a follow-up question into a standalone one using the chat history.
+
+    Returns the original question when there is no history or the LLM call fails
+    or returns something unusable.
+    """
+    if not history:
+        return question
+
+    lines = []
+    for q, a in history:
+        short = a if len(a) <= _HISTORY_ANSWER_CHARS else a[:_HISTORY_ANSWER_CHARS].rstrip() + "..."
+        lines.append(f"User: {q}\nAssistant: {short}")
+    prompt = REWRITE_PROMPT.format(history="\n".join(lines), question=question)
+
+    try:
+        response = ollama.generate(
+            model=generation_model,
+            prompt=prompt,
+            stream=False,
+            options={"temperature": 0},
+        )
+        rewritten = response["response"].strip().strip('"').strip()
+    except Exception as e:
+        logger.warning(f"Question rewrite failed, using original: {e}")
+        return question
+
+    # Keep only the first line; reject empty or runaway output.
+    rewritten = rewritten.splitlines()[0].strip() if rewritten else ""
+    if not rewritten or len(rewritten) > _MAX_REWRITE_CHARS:
+        return question
+    return rewritten
+
+
 def query_and_generate(
     query_text: str,
     collection_name: str = "product_docs",

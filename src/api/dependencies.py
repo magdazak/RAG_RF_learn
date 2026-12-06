@@ -4,8 +4,9 @@ Shared dependencies and in-memory state for the API routes.
 
 import logging
 import time
+from collections import deque
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List, Tuple
 
 import chromadb
 
@@ -31,6 +32,7 @@ def get_chroma_client(persist_dir: str = CHROMA_PERSIST_DIR) -> chromadb.ClientA
         logger.info("ChromaDB client initialised (persist_dir=%s).", persist_dir)
     client = _chroma_client
     return client
+
 
 def document_exists(doc_id: str, collection_name: str, persist_dir: str = CHROMA_PERSIST_DIR) -> bool:
     """
@@ -102,3 +104,41 @@ def cleanup_expired_jobs(ttl_seconds: float = JOB_TTL_SECONDS) -> int:
     return len(expired)
 
 
+# --- Chat sessions -------------------------------------------------
+# session_id -> last N (question, answer) turns. In memory only: resets on restart.
+CHAT_MAX_TURNS = 6
+CHAT_TTL_SECONDS = 2 * 60 * 60  # 2 hours of inactivity
+CHAT_MAX_SESSIONS = 500  # hard cap so the store cannot grow without bound
+
+chat_sessions: Dict[str, deque] = {}
+chat_last_used: Dict[str, float] = {}
+
+
+def get_chat_history(session_id: str) -> List[Tuple[str, str]]:
+    """Return the stored (question, answer) turns of a session (oldest first)."""
+    return list(chat_sessions.get(session_id, ()))
+
+
+def add_chat_turn(session_id: str, question: str, answer: str) -> None:
+    """Append a turn to a session, keeping only the last CHAT_MAX_TURNS."""
+    cleanup_expired_chat_sessions()
+    if session_id not in chat_sessions and len(chat_sessions) >= CHAT_MAX_SESSIONS:
+        oldest = min(chat_last_used, key=lambda sid: chat_last_used[sid])
+        clear_chat_session(oldest)
+    chat_sessions.setdefault(session_id, deque(maxlen=CHAT_MAX_TURNS)).append((question, answer))
+    chat_last_used[session_id] = time.time()
+
+
+def clear_chat_session(session_id: str) -> bool:
+    """Delete a session. Returns True if it existed."""
+    chat_last_used.pop(session_id, None)
+    return chat_sessions.pop(session_id, None) is not None
+
+
+def cleanup_expired_chat_sessions(ttl_seconds: float = CHAT_TTL_SECONDS) -> int:
+    """Remove sessions not used for `ttl_seconds`. Returns the number removed."""
+    now = time.time()
+    expired = [sid for sid, used in chat_last_used.items() if now - used > ttl_seconds]
+    for sid in expired:
+        clear_chat_session(sid)
+    return len(expired)
