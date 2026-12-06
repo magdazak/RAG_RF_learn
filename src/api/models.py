@@ -20,9 +20,12 @@ class SourceInfo(BaseModel):
     args: List[str] = Field(default_factory=list, description="Keyword arguments")
     tags: List[str] = Field(default_factory=list, description="Tags")
     score: Optional[float] = Field(
-        default=None, description="Vector distance (lower = closer); null for lexical name matches"
+        default=None, description="Relevance 0-1 (higher = better), from rank fusion of vector + name matching"
     )
-    match: str = Field(default="vector", description="'vector' or 'lexical'")
+    distance: Optional[float] = Field(
+        default=None, description="Raw vector distance (lower = closer); null for name-only matches"
+    )
+    match: str = Field(default="vector", description="'vector', 'lexical' or 'both'")
     snippet: str = Field(default="", description="Trimmed chunk text")
     text: Optional[str] = Field(default=None, description="Full chunk text (only if include_text=true)")
 

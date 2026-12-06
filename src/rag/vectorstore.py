@@ -101,22 +101,36 @@ _STOPWORDS = {
     "which", "with", "keyword", "keywords", "test", "tests", "case", "cases", "there",
 }
 MAX_LEXICAL_HITS = 6
+RRF_K = 60  # 'reciprocal rank fusion constant' - smoothing value for merging two ranked lists: a hit at rank r scores 1/(RRF_K + r). Higher = ranks matter less.
+
 
 _RF_TYPES = {"keyword", "testcase", "locator", "python_keyword"}
 
 RF_SYSTEM_PROMPT = """You are an assistant for a Robot Framework test project. Answer ONLY from the context below.
+Each context item starts with a header line "File / Keyword name" - take the file and keyword name from that header.
 Rules:
-- Use keyword/test names EXACTLY as written in the context (including the file prefix, e.g. `NetShare.Stop Net`).
-- List only keywords that actually perform the requested action. Do not list helper or unrelated keywords that merely appear inside another keyword's body.
-- If nothing in the context matches, say so instead of guessing.
-- Reply in Markdown using this structure:
+- Write keyword names exactly as in the header, WITHOUT arguments (no "timeout=5 min").
+- List only keywords that themselves perform the requested action. Never list keywords that merely appear called inside another keyword's body.
+- Always fill in the real file name from the header. Never write the word "file" as a placeholder.
+- If nothing in the context matches, reply only: "No matching keyword found in the context."
+- ALWAYS reply in exactly this Markdown format, with all three section titles:
 
 **Answer:** one or two sentences.
 
 **Keywords:**
-- `Keyword name` (`file`) - one-line purpose
+- `Keyword name` (`FileName`) - one-line purpose
 
-**Related:** optional, short list of other relevant keywords (omit if none)."""
+**Related:** other relevant keywords from the context as `Keyword name` (`FileName`), or "none".
+
+Example of the format (the names are made up):
+
+**Answer:** To restart the service use the two keywords below.
+
+**Keywords:**
+- `Stop Service` (`CommonShare`) - stops the service
+- `Start Service` (`CommonShare`) - starts the service and waits until it is up
+
+**Related:** `Clean database` (`CommonShare`)"""
 
 
 def _lexical_name_matches(collection, query_text: str, where, where_document) -> List[Dict]:
@@ -147,7 +161,7 @@ def _lexical_name_matches(collection, query_text: str, where, where_document) ->
             if meta.get("type") not in ("keyword", "testcase", "python_keyword"):
                 continue
             name_words = re.findall(r"[a-z0-9_]+", (meta.get("name") or "").lower())
-            if all(any(n.startswith(w) for n in name_words) for w in words):
+            if all(any(w in n for n in name_words) for w in words):
                 hits.append((len(name_words), cid, meta))
         if len(data["ids"]) < page:
             break
@@ -162,7 +176,7 @@ def _lexical_name_matches(collection, query_text: str, where, where_document) ->
     fetched = collection.get(ids=[h[1] for h in hits], include=["documents"])
     texts = dict(zip(fetched["ids"], fetched["documents"]))
     return [
-        {"text": texts[cid], "heading": m.get("heading", ""), "distance": None,
+        {"id": cid, "text": texts[cid], "heading": m.get("heading", ""), "distance": None,
          "metadata": dict(m), "match": "lexical"}
         for _, cid, m in hits
     ]
@@ -208,26 +222,50 @@ def query_vectorstore(
     )
 
     output = []
-    for text, meta, dist in zip(
+    for cid, text, meta, dist in zip(
+        results["ids"][0],
         results["documents"][0],
         results["metadatas"][0],
         results["distances"][0],
     ):
         output.append({
+            "id":       cid,
             "text":     text,
             "heading":  meta.get("heading", ""),
             "distance": dist,
             "metadata": dict(meta),
+            "match":    "vector",
         })
 
     lexical = _lexical_name_matches(collection, query_text, where, where_document)
-    if not lexical:
-        return output
+    return _fuse_rankings(output, lexical, n_results)
 
-    # Lexical hits first, then vector hits not already included.
-    seen = {h["text"] for h in lexical}
-    vector_hits = [h for h in output if h["text"] not in seen]
-    return lexical + vector_hits[:max(2, n_results - len(lexical))]
+
+def _fuse_rankings(vector_hits: List[Dict], lexical_hits: List[Dict], n_results: int) -> List[Dict]:
+    """
+    Merge vector and lexical hits with reciprocal rank fusion (RRF).
+
+    Each hit gets sum(1 / (RRF_K + rank)) over the lists it appears in, normalized to 0-1
+    (1.0 = top of both lists). Chunks found by both methods rank highest and are marked
+    match="both". Returns at most n_results hits, best first, each with a "score".
+    """
+    fused: Dict[str, Dict] = {}
+    for hits in (vector_hits, lexical_hits):
+        for rank, hit in enumerate(hits, start=1):
+            entry = fused.get(hit["id"])
+            if entry is None:
+                entry = fused[hit["id"]] = {**hit, "score": 0.0}
+            elif entry["match"] != hit["match"]:
+                entry["match"] = "both"
+                if entry.get("distance") is None:
+                    entry["distance"] = hit.get("distance")
+            entry["score"] += 1.0 / (RRF_K + rank)
+
+    max_score = 2.0 / (RRF_K + 1) if lexical_hits else 1.0 / (RRF_K + 1)
+    ranked = sorted(fused.values(), key=lambda h: h["score"], reverse=True)[:n_results]
+    for hit in ranked:
+        hit["score"] = round(hit["score"] / max_score, 4)
+    return ranked
 
 
 def query_and_generate(
@@ -343,6 +381,7 @@ Answer:"""
             model=generation_model,
             prompt=prompt,
             stream=False,
+            options={"temperature": 0},
         )
         answer = response["response"].strip()
     except Exception as e:

@@ -1,6 +1,6 @@
-## Chat-like Responses — Suggestions and Plan (without LangChain first)
+## Chat-like Responses - Suggestions and Plan (without LangChain first)
 
-> Status: **Proposed** · Context: `POST /api/v1/query` on the `product_ast` (RF) collection
+> Status: **In progress** · Context: `POST /api/v1/query` on the `product_ast` (RF) collection
 > Related: [LangChain_Integration_Plan.md](LangChain_plan/LangChain_Integration_Plan.md),
 > [RF_collection_plan.md](../work_private/RF_collection_plan.md) (§9.7)
 
@@ -41,7 +41,7 @@ LangChain is **not required** as the base for it.
 
 ### 3. Plan (ordered by effort)
 
-#### Step 1 — Better prompt (~1 h, no new dependency)
+#### ✅ Step 1 - Better prompt 
 - Add optional `system_prompt` / `prompt_template` parameter to `query_and_generate`
   (default = current behaviour, so `product_docs` is unaffected; see RF plan §9.7).
 - RF prompt rules:
@@ -54,7 +54,7 @@ LangChain is **not required** as the base for it.
   2. Bullet list: `` `Keyword` (`file`) – purpose ``
   3. Related (optional)
 
-#### Step 2 — Clean response model (~1 h)
+#### ✅ Step 2 - Clean response model 
 - Return structured sources (`RobotKeywordResult`): `name`, `type`, `source_file`, `args` (list),
   `score`, `snippet` (trimmed text).
 - Remove duplicated `heading` / `metadata.heading`; keep full text only behind an option
@@ -63,22 +63,9 @@ LangChain is **not required** as the base for it.
   always provide a score.
 - Accept a JSON body in addition to form data.
 
-#### Step 3 — Streaming (~0.5 day)
-- `ollama.generate(stream=True)` + FastAPI `StreamingResponse` (SSE or chunked text).
-- Send sources first (or last), then tokens. Biggest improvement in perceived speed.
+#### 3a. Implementation status of Steps 1 & 2 - tested 2026-11-14
 
-#### Step 4 — Simple chat memory (~0.5 day)
-- Optional `session_id`; in-memory history of the last N turns (same pattern as the job store,
-  with TTL cleanup).
-- Rewrite follow-up questions into standalone queries with one extra LLM call before retrieval.
-  Equivalent to LangChain's history-aware retriever in ~30 lines.
-
-#### Step 5 — Chat UI (optional)
-- Small Streamlit or Gradio page calling the API (streaming + sources panel). No LangChain needed.
-
----
-
-### 3a. Implementation status (Steps 1 & 2) — tested 2026-11-14
+> Before Step 4, the quick fixes 1 and 2 below are done first (see "Follow-up fixes" at the end of this section).
 
 **Implemented**
 - `src/rag/vectorstore.py`: `system_prompt` parameter on `query_and_generate`; `RF_SYSTEM_PROMPT` is used
@@ -106,12 +93,42 @@ LangChain is **not required** as the base for it.
    → Options: stronger/shorter prompt with a concrete example, `temperature=0` via `options`, bigger model.
 2. **Source ordering unchanged**: lexical hits (`score: null`) are still first and are weakly relevant
    (`Log in after Net restart`, wildfly config keyword), while the keywords that actually answer
-   (`Stop Net`, `Start Net services`) are not in `sources` at all — they only appear inside other chunks' bodies.
+   (`Stop Net`, `Start Net services`) are not in `sources` at all - they only appear inside other chunks' bodies.
    → Needs ranking work (e.g. rank fusion) and/or better lexical scoring (name match on `restart` + `Net` ranks
    `Stop`/`Start Net services` lower than keywords containing "restart" in the name).
 3. **Distances ~275–312** still look like L2 on unnormalized vectors; `hnsw:space` not yet checked.
 
-**Next:** fix 1 (prompt example + `temperature=0`), then 2 (merge ranking), then 3 (distance metric); Steps 3–5 as planned.
+**Follow-up fixes (2026-12-06)**
+- ✅ Fix 1 - prompt: concrete (made-up) example, explicit "no arguments / no placeholder" rules, `temperature=0`.
+  Two test runs gave the identical Answer/Keywords/Related layout, real file names, no "(file)" placeholder, no
+  argument text in names.
+- ✅ Fix 2 - ranking: vector and lexical hits are merged with reciprocal rank fusion. `sources[].score` is now a
+  0-1 relevance (higher = better) and is always set; raw vector `distance` is a separate field (null for name-only
+  hits); `match` is `vector` / `lexical` / `both`. Lexical name matching now uses substring (not prefix) matching,
+  so "Net" also matches names containing a longer product word.
+- ⚠️ Still open: `Stop Net` / `Start Net services` are not in `sources` (their names don't contain "restart", so
+  neither method retrieves them; the LLM finds them in other chunks' bodies). Ideas: query expansion with
+  synonyms (restart -> stop/start), or boost chunks referenced from top hits. When only vector hits exist,
+  score is purely rank-based (top = 1.0), not an absolute confidence.
+- ⏳ Fix 3 (distance metric, `hnsw:space`) not checked yet.
+
+**Next:** Step 4 (chat memory), then Step 3 (streaming), Step 5 as planned; fix 3 and the open item above when convenient.
+
+#### Step 3 - Streaming - not started (do after Step 4)
+- `ollama.generate(stream=True)` + FastAPI `StreamingResponse` (SSE or chunked text).
+- Send sources first (or last), then tokens. Biggest improvement in perceived speed.
+
+#### Step 4 - Simple chat memory (~0.5 day)
+- Optional `session_id`; in-memory history of the last N turns (same pattern as the job store,
+with TTL cleanup).
+- Rewrite follow-up questions into standalone queries with one extra LLM call before retrieval.
+Equivalent to LangChain's history-aware retriever in ~30 lines.
+
+#### Step 5 - Chat UI (optional)
+- Small Streamlit or Gradio page calling the API (streaming + sources panel). No LangChain needed.
+
+---
+
 
 ---
 
