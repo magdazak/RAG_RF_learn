@@ -176,12 +176,30 @@ flowchart LR
   `sources` (match `lexical`), next to `Start Net and log in`, `Log in after Net restart` (`both`) and
   `Clean database` (`vector`).
 - ✅ Fix 3 checked (2026-12-13): the collection config is empty (`{}`), so Chroma uses its default metric, L2.
-  This explains distances ~275-312. Changing it means recreating the collection with `hnsw:space=cosine` and
-  re-embedding all chunks - not done yet.
+  This explains distances ~275-312. Changing it means recreating the collection with `hnsw:space=cosine` - not done yet.
+
+<details>
+<summary>ℹ️  Why a cosine rebuild is useful</summary>
+
+  - L2 depends on vector length as well as direction; text embeddings are usually compared by direction (angle),
+    and cosine is the standard metric for that.
+  - With cosine, `distance` has a known range (0 = same direction, up to 2), so raw values are easier to read and compare.
+
+  **Why it is not urgent**
+  - RRF uses only rank positions, not raw distances. The metric therefore changes only the order of vector hits, and only
+    when the embeddings are not normalized. For normalized vectors, L2 and cosine rank the same.
+  - The displayed `score` is already a rank-based 0-1 value and does not depend on the metric.
+
+  **Correction:** `hnsw:space` is fixed at collection creation, so the collection must be recreated. Re-embedding is
+  probably **not** needed: read the stored vectors (`get(include=["embeddings"])`) and upsert them into the new cosine
+  collection, as long as the same embedding model is used. Re-embedding is only needed if the model changes or the
+  vectors were never stored.
+
+</details>
 
 **Next:** 
 1. ~~Step 3 (streaming)~~ done, 
-2. Step 5 (chat UI; step 4 is implemented) - can use `/query/stream`, 
+2. Step 5 (chat UI; step 4 is implemented) - can use `/query/stream`, ⚠️TODO ⚠️
 3. cosine collection rebuild when convenient (see Fix 3).
 
 ---
