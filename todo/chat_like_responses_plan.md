@@ -264,3 +264,87 @@ lexical + vector search with `where` filters is custom behaviour LangChain would
 | `src/api/models.py` | `RobotKeywordResult`, updated query request/response models |
 | `src/api/dependencies.py` | in-memory chat session store (Step 4) |
 
+---
+
+<details>
+<summary><strong>ℹ️  Glossary</strong></summary>
+
+#### Reciprocal rank fusion (RRF)
+
+**What it is:** a way to merge several ranked lists into one ranking. Only the rank position of each hit is used,
+not its raw score, so lists with incomparable scales can be combined (here: Chroma vector distances and lexical name matches).
+
+**Where:** `_fuse_rankings()` in `src/rag/vectorstore.py`, constant `RRF_K = 60`.
+
+**How it works:**
+1. Each list is ranked from best to worst (rank `r` starts at 1).
+2. A hit at rank `r` in a list adds `1 / (RRF_K + r)` to its score.
+3. A chunk found by several methods gets the sum of its contributions and is marked `match = "both"`.
+4. The total is normalized to 0-1 by dividing by the best possible score (`2 / (RRF_K + 1)` when lexical hits exist,
+   otherwise `1 / (RRF_K + 1)`). Rank 1 in both lists gives `1.0`.
+5. Hits are sorted by score and cut to `n_results`.
+
+**Example** (lexical hits present): rank 1 only in the vector list gives `0.5`; rank 1 in both lists gives `1.0`;
+rank 3 only in the lexical list gives about `0.4`.
+
+**Effect of `RRF_K`:** a higher value makes rank position matter less (rank 1 and rank 5 score closer together);
+a lower value favours the top positions more strongly. `60` is the common default from the original RRF paper.
+
+**Why it is used here:**
+- Vector distances (L2, unnormalized) and lexical matches (no distance) cannot be compared directly.
+- A chunk that is found by both methods is ranked first without any manual weighting.
+- It fixes the earlier ordering problem where lexical hits were always listed first.
+
+**Limits:**
+- The score is relative to the result list, not an absolute confidence. If only one method returns hits, the top hit still gets `1.0`.
+- RRF ignores how far apart the scores are; a very confident vector hit at rank 2 counts the same as a weak one at rank 2.
+
+#### Pydantic `BaseModel`
+
+Base class that validates input data against its type hints and serializes it to JSON. Used in `src/api/models.py` (`SourceInfo`, `QueryRequest`, `QueryResponse`).
+
+#### `Field(...)`
+
+Pydantic field metadata: constraints (`min_length`, `ge`, `le`, `max_length`) and descriptions shown in the API docs. `...` means the field is required. Example: `Field(..., min_length=1)`.
+
+#### `default_factory`
+
+Callable that creates a new default value for each instance, e.g. `Field(default_factory=list)`. Avoids sharing one mutable default list between instances.
+
+#### `Form(...)`
+
+FastAPI parameter that reads a value from a form-encoded request body instead of JSON. `...` means required. Used by `POST /api/v1/query`.
+
+#### Singleton (module-level cache)
+
+One shared object created once at module level and reused on every call. Example: `_chroma_client` in `src/api/dependencies.py`, created on first use by `get_chroma_client()`.
+
+#### `deque(maxlen=N)`
+
+Double-ended queue with a fixed maximum size. When full, appending drops the oldest item automatically. Used to keep the last 6 chat turns per session.
+
+#### `Literal[...]`
+
+Type hint that restricts a value to a fixed set of literal values. FastAPI rejects other values. Used for the `type` and `project` filters.
+
+#### `# noqa`
+
+Inline comment that tells the linter to ignore warnings on that line, optionally for a specific rule. Example: `except Exception:  # noqa: BLE001` in `dependencies.py`.
+
+#### TTL (time to live)
+
+Time after which stored data expires and is removed. Used for background jobs (24 h) and idle chat sessions (2 h of inactivity).
+
+#### Upsert
+
+Single operation that inserts a record or replaces it if the id already exists. ChromaDB `collection.upsert()` is used in `build_vectorstore()`, so re-processing the same document overwrites its chunks.
+
+#### L2 distance vs cosine (`hnsw:space`)
+
+L2 is the straight-line (Euclidean) distance between two vectors; cosine measures the angle between them. `hnsw:space` sets the metric of a ChromaDB collection's index. The current collection uses the default (L2). Changing it requires recreating the collection and re-embedding all chunks (Fix 3).
+
+#### `temperature`
+
+LLM sampling parameter that controls randomness of the output. `0` gives the most deterministic answer. Used for the question rewrite and the answer generation.
+
+</details>
