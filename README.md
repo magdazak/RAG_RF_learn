@@ -49,6 +49,35 @@ flowchart LR
     Web[DuckDuckGo<br/>optional] -.-> LLM
 ```
 
+### Basic API Flow
+
+The same pipeline, driven through the REST API (`api_server.py`):
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as FastAPI (api_server.py)
+    participant O as Ollama
+    participant DB as ChromaDB
+
+    Note over C,DB: 1. Upload a document (background job)
+    C->>API: POST /api/v1/documents (PDF)
+    API-->>C: 202 + job_id
+    API->>O: Embed chunks (nomic-embed-text)
+    API->>DB: Store chunks in collection
+    C->>API: GET /api/v1/documents/:job_id
+    API-->>C: Processing status
+
+    Note over C,DB: 2. Ask a question
+    C->>API: POST /api/v1/query (question)
+    API->>O: Embed question
+    API->>DB: Find top-N similar chunks
+    API->>O: Generate answer (llama3.1:8b) from chunks
+    API-->>C: Answer + sources
+```
+
+> ℹ️ For more detailed explanations of the pipelines and API usage, see [src/rag/README.md](src/rag/README.md).
+
 ## Features
 
 <details>
