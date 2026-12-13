@@ -22,6 +22,64 @@ LangChain is **not required** as the base for it.
 
 ---
 
+### 1a. Overview workflow
+
+General view of the request flow after Steps 1-4 (LangChain-free), in three charts: a basic overview first, then two detailed charts.
+
+**Basic overview**
+
+```mermaid
+flowchart LR
+    Q["User asks a question"] --> R["Find matching RF chunks<br/>(keyword search + vector search)"]
+    R --> A["LLM writes the answer<br/>from those chunks"]
+    A --> O["Answer + sources<br/>returned to the user"]
+    O -. "follow-up question" .-> Q
+```
+
+**Chart 1 - Question preparation and retrieval**
+
+```mermaid
+flowchart LR
+    U["Client question<br/>(+ optional session_id)"] --> EP["POST /api/v1/query/json<br/>or /query/stream"]
+    EP --> H{"session_id given and<br/>history exists?"}
+    H -- yes --> RW["rewrite_question()<br/>LLM, temperature 0"]
+    H -- no --> SQ["Standalone question"]
+    RW --> SQ
+
+    SQ --> VS["Vector search<br/>(Chroma, L2)"]
+    SQ --> LX["Lexical name match<br/>+ synonym expansion"]
+    VS --> RRF["Reciprocal rank fusion<br/>score 0-1, match = vector / lexical / both"]
+    LX --> RRF
+
+    RRF --> CTX["Top chunks as context<br/>+ compact sources"]
+    CTX --> PR{"Chunk type?"}
+    PR -- "keyword / testcase /<br/>locator / python_keyword" --> RFP["RF_SYSTEM_PROMPT"]
+    PR -- "other (docs)" --> DP["Default docs prompt"]
+```
+
+**Chart 2 - Generation, delivery and memory**
+
+```mermaid
+flowchart LR
+    P["Prompt<br/>(RF_SYSTEM_PROMPT or docs prompt)"] --> GEN["Ollama generate<br/>temperature 0"]
+
+    GEN --> OUT{"Delivery"}
+    OUT -- "/query/json, /query" --> RESP["Full JSON response<br/>answer + sources + session_id"]
+    OUT -- "/query/stream" --> SSE["SSE events<br/>meta -> token ... -> done"]
+
+    RESP --> MEM["Save turn to session memory<br/>(last 6 turns, 2 h TTL)"]
+    SSE --> MEM
+    MEM -. "next turn with same session_id" .-> H["Question preparation<br/>(chart 1)"]
+```
+
+**Reading the charts:**
+- Chart 1 ends with the prompt choice; chart 2 starts from that prompt.
+- Without `session_id` the flow is stateless: skip the rewrite and the memory step.
+- Retrieval runs before the first streamed event, so retrieval errors are still normal HTTP errors.
+- The turn is stored only after the full answer exists.
+
+---
+
 ### 2. Observations from the sample response
 
 1. **Answer quality**
