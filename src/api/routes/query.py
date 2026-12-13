@@ -2,12 +2,14 @@
 Query endpoint - exposes the RAG retrieval + generation pipeline via HTTP.
 """
 
+import json
 import logging
 import time
 
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Form, HTTPException
+from fastapi.responses import StreamingResponse
 
 from src.api.dependencies import CHROMA_PERSIST_DIR, add_chat_turn, clear_chat_session, get_chat_history
 from src.api.models import QueryRequest, QueryResponse, SourceInfo
@@ -43,6 +45,22 @@ def _to_source(chunk: dict, include_text: bool) -> SourceInfo:
         snippet=snippet,
         text=text if include_text else None,
     )
+
+
+def _to_http_error(exc: Exception, collection_name: str) -> HTTPException:
+    """Map a retrieval/generation exception to the matching HTTP error."""
+    if isinstance(exc, ConnectionError):
+        logger.exception("Could not reach Ollama")
+        return HTTPException(
+            status_code=503,
+            detail="Ollama service is unavailable. Ensure `ollama serve` is running.",
+        )
+    if isinstance(exc, ValueError):
+        # ChromaDB raises ValueError for non-existent collections in some versions
+        logger.warning("Collection lookup failed: %s", exc)
+        return HTTPException(status_code=404, detail=f"Collection '{collection_name}' not found.")
+    logger.exception("Query processing failed")
+    return HTTPException(status_code=500, detail=f"Failed to process the query: {exc}")
 
 
 def _run_query(
@@ -88,25 +106,8 @@ def _run_query(
             where=where,
             where_document=where_document,
         )
-    except ConnectionError as exc:
-        logger.exception("Could not reach Ollama")
-        raise HTTPException(
-            status_code=503,
-            detail="Ollama service is unavailable. Ensure `ollama serve` is running.",
-        ) from exc
-    except ValueError as exc:
-        # ChromaDB raises ValueError for non-existent collections in some versions
-        logger.warning("Collection lookup failed: %s", exc)
-        raise HTTPException(
-            status_code=404,
-            detail=f"Collection '{collection_name}' not found.",
-        ) from exc
     except Exception as exc:
-        logger.exception("Query processing failed")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process the query: {exc}",
-        ) from exc
+        raise _to_http_error(exc, collection_name) from exc
 
     if session_id:
         add_chat_turn(session_id, question, answer)
@@ -118,6 +119,91 @@ def _run_query(
         sources=[_to_source(s, include_text) for s in sources],
         processing_time=time.time() - start_time,
         used_web_search=web_search,
+    )
+
+
+def _sse(event: str, payload: dict) -> str:
+    """Format one Server-Sent Event."""
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@router.post("/query/stream", tags=["Query"])
+def query_stream(body: QueryRequest) -> StreamingResponse:
+    """
+    Same input as `POST /query/json`, but the answer is streamed as Server-Sent Events:
+
+    - `meta`  - `{session_id, rewritten_question, sources}` (sent first, before any token)
+    - `token` - `{text}` (repeated, one per generated piece of text)
+    - `done`  - `{processing_time, used_web_search}`
+    - `error` - `{detail}` (only if generation fails after the stream started)
+
+    Retrieval errors (unknown collection, Ollama down) are returned as normal HTTP errors
+    before the stream starts. The chat turn is stored only after the full answer was generated.
+    """
+    from src.rag.vectorstore import (
+        build_prompt,
+        build_where,
+        build_where_document,
+        query_vectorstore,
+        rewrite_question,
+        stream_answer,
+    )
+
+    start_time = time.time()
+    where = build_where(project=body.project, source_file=body.source_file, type=body.type)
+    where_document = build_where_document(body.contains)
+
+    session_id = (body.session_id or "").strip() or None
+    search_question = body.question
+    if session_id:
+        search_question = rewrite_question(body.question, get_chat_history(session_id))
+
+    try:
+        chunks = query_vectorstore(
+            query_text=search_question,
+            collection_name=body.collection_name,
+            persist_dir=CHROMA_PERSIST_DIR,
+            n_results=body.n_results,
+            where=where,
+            where_document=where_document,
+        )
+        prompt = build_prompt(search_question, chunks, use_web_search=body.web_search)
+    except Exception as exc:
+        raise _to_http_error(exc, body.collection_name) from exc
+
+    def event_stream():
+        yield _sse("meta", {
+            "session_id": session_id,
+            "rewritten_question": search_question if search_question != body.question else None,
+            "sources": [_to_source(c, body.include_text).model_dump() for c in chunks],
+        })
+
+        parts = []
+        try:
+            if prompt is None:
+                parts.append("No relevant information found to answer this question.")
+                yield _sse("token", {"text": parts[0]})
+            else:
+                for token in stream_answer(prompt):
+                    parts.append(token)
+                    yield _sse("token", {"text": token})
+        except Exception as exc:  # noqa: BLE001 - the stream already started, report in-band
+            logger.exception("Streaming generation failed")
+            yield _sse("error", {"detail": f"Could not generate an answer: {exc}"})
+            return
+
+        if session_id:
+            add_chat_turn(session_id, body.question, "".join(parts))
+
+        yield _sse("done", {
+            "processing_time": time.time() - start_time,
+            "used_web_search": body.web_search,
+        })
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

@@ -122,15 +122,37 @@ LangChain is **not required** as the base for it.
   re-embedding all chunks - not done yet.
 
 **Next:** 
-1. Step 3 (streaming) - on hold by request, 
-2. then Step 5 (step 4 is implemented), 
+1. ~~Step 3 (streaming)~~ done, 
+2. Step 5 (chat UI; step 4 is implemented) - can use `/query/stream`, 
 3. cosine collection rebuild when convenient (see Fix 3).
 
 ---
 
-#### Step 3 - Streaming - not started (do after Step 4)
-- `ollama.generate(stream=True)` + FastAPI `StreamingResponse` (SSE or chunked text).
-- Send sources first (or last), then tokens. Biggest improvement in perceived speed.
+#### ✅ Step 3 - Streaming (2026-12-13)
+
+**Why streaming is useful:** a full answer takes ~10-20 s to generate, and without streaming the client sees nothing
+until the last token is ready. With streaming the sources arrive immediately and the answer text appears word by word
+while the LLM is still writing, as in common chat apps. Total time is the same, but the *perceived* wait drops from
+~10-20 s to only the retrieval time (a few seconds, not measured) until the first visible output. It also lets a client show the sources first, and cancel a
+long or wrong answer early.
+
+- `src/rag/vectorstore.py`: prompt building moved into `build_prompt()` (shared with `query_and_generate`, behaviour
+  unchanged); new `stream_answer()` wraps `ollama.generate(stream=True)` and yields tokens.
+- `src/api/routes/query.py`: new `POST /api/v1/query/stream` (JSON body = `QueryRequest`), Server-Sent Events:
+  - `meta` - `{session_id, rewritten_question, sources}` (sent first, before any token)
+  - `token` - `{text}` (repeated)
+  - `done` - `{processing_time, used_web_search}`
+  - `error` - `{detail}` (only if generation fails after the stream started)
+- Retrieval errors (unknown collection, Ollama down) are still normal HTTP errors, because retrieval runs before the
+  stream starts (shared `_to_http_error()`). The chat turn is stored only after the full answer was generated.
+- **Tested:** `meta` event with sources arrives first, then `token` events (`curl -N`). Not yet tested: a follow-up
+  with `session_id` over the stream, and an error mid-stream.
+- Note: the `rewrite_question` LLM call for follow-ups still runs before the first event (~+5-10 s).
+
+Example:
+```powershell
+curl.exe -N -X POST http://localhost:8000/api/v1/query/stream -H "Content-Type: application/json" --data-binary "@q.json"
+```
 
 ---
 

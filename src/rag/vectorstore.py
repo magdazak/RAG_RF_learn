@@ -17,7 +17,7 @@ import re
 import uuid
 import chromadb
 import ollama
-from typing import List, Dict, Optional, Tuple, Union
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 from src.rag.embeddings import get_embedding, DEFAULT_EMBED_MODEL
 
 logger = logging.getLogger(__name__)
@@ -351,6 +351,78 @@ def rewrite_question(
     return rewritten
 
 
+def build_prompt(
+    query_text: str,
+    chunks: List[Dict],
+    use_web_search: bool = False,
+    system_prompt: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Build the LLM prompt from retrieved chunks (plus optional web results).
+
+    Returns None when there is no context at all. Uses RF_SYSTEM_PROMPT automatically when
+    `system_prompt` is None and the chunks are Robot Framework keywords/tests.
+    """
+    context_parts = []
+
+    if chunks:
+        context_parts.append("=== FROM YOUR DOCUMENTS ===")
+        for chunk in chunks:
+            if chunk.get("heading"):
+                context_parts.append(f"**{chunk['heading']}**\n{chunk['text']}")
+            else:
+                context_parts.append(chunk["text"])
+
+    if use_web_search:
+        from src.rag.web_search import search_web
+        web_results = search_web(query_text, max_results=3)
+
+        if web_results:
+            context_parts.append("\n=== FROM WEB SEARCH ===")
+            for result in web_results:
+                context_parts.append(f"{result['text']}\nSource: {result['source']}")
+
+    if not context_parts:
+        return None
+
+    context = "\n\n".join(context_parts)
+
+    if system_prompt is None and any(
+        (c.get("metadata") or {}).get("type") in _RF_TYPES for c in chunks
+    ):
+        system_prompt = RF_SYSTEM_PROMPT
+
+    if system_prompt:
+        return f"""{system_prompt}
+
+Context:
+{context}
+
+Question: {query_text}
+
+Answer:"""
+    return f"""Based on the following information, provide a concise and direct answer to the question.
+
+{context}
+
+Question: {query_text}
+
+Answer:"""
+
+
+def stream_answer(prompt: str, generation_model: str = DEFAULT_GENERATION_MODEL) -> Iterator[str]:
+    """Yield the LLM answer token by token (Ollama streaming). Errors propagate to the caller."""
+    for part in ollama.generate(
+        model=generation_model,
+        prompt=prompt,
+        stream=True,
+        options={"temperature": 0},
+    ):
+        token = part["response"]
+        if token:
+            yield token
+
+
 def query_and_generate(
     query_text: str,
     collection_name: str = "product_docs",
@@ -408,56 +480,12 @@ def query_and_generate(
     
     logger.info(f"Retrieved {len(chunks)} chunks from local vector store")
 
-    context_parts = []
-    
-    # Add document chunks
-    if chunks:
-        context_parts.append("=== FROM YOUR DOCUMENTS ===")
-        for chunk in chunks:
-            if chunk.get("heading"):
-                context_parts.append(f"**{chunk['heading']}**\n{chunk['text']}")
-            else:
-                context_parts.append(chunk["text"])
-    
-    # Add web search results if enabled
-    if use_web_search:
-        from src.rag.web_search import search_web
-        web_results = search_web(query_text, max_results=3)
-        
-        if web_results:
-            context_parts.append("\n=== FROM WEB SEARCH ===")
-            for result in web_results:
-                context_parts.append(f"{result['text']}\nSource: {result['source']}")
-
-    if not context_parts:
+    prompt = build_prompt(query_text, chunks, use_web_search, system_prompt)
+    if prompt is None:
         answer = "No relevant information found to answer this question."
         return (answer, chunks) if return_sources else answer
 
-    context = "\n\n".join(context_parts)
-
     # Generate answer using LLM
-    if system_prompt is None and any(
-        (c.get("metadata") or {}).get("type") in _RF_TYPES for c in chunks
-    ):
-        system_prompt = RF_SYSTEM_PROMPT
-
-    if system_prompt:
-        prompt = f"""{system_prompt}
-
-Context:
-{context}
-
-Question: {query_text}
-
-Answer:"""
-    else:
-        prompt = f"""Based on the following information, provide a concise and direct answer to the question.
-
-{context}
-
-Question: {query_text}
-
-Answer:"""
 
     try:
         response = ollama.generate(
