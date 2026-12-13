@@ -112,13 +112,19 @@ LangChain is **not required** as the base for it.
   neither method retrieves them; the LLM finds them in other chunks' bodies). Ideas: query expansion with
   synonyms (restart -> stop/start), or boost chunks referenced from top hits. When only vector hits exist,
   score is purely rank-based (top = 1.0), not an absolute confidence.
-- ⏳ Fix 3 (distance metric, `hnsw:space`) not checked yet.
+- ✅ Retrieval gap fixed (2026-12-13): deterministic synonym expansion (`_SYNONYM_GROUPS`, `_expand_word()` in
+  `src/rag/vectorstore.py`) on the lexical name match only (no extra LLM call). "restart" now also matches names
+  containing "stop" / "start". Re-tested "keywords to restart Net": `Stop Net` and `Start Net services` are now in
+  `sources` (match `lexical`), next to `Start Net and log in`, `Log in after Net restart` (`both`) and
+  `Clean database` (`vector`).
+- ✅ Fix 3 checked (2026-12-13): the collection config is empty (`{}`), so Chroma uses its default metric, L2.
+  This explains distances ~275-312. Changing it means recreating the collection with `hnsw:space=cosine` and
+  re-embedding all chunks - not done yet.
 
 **Next:** 
-1. fix the retrieval gap (query expansion) next, 
-2. then Step 3 (streaming) 
-3. then Step 5 (step 4 is implemented) 
-4. fix 3 when convenient.
+1. Step 3 (streaming) - on hold by request, 
+2. then Step 5 (step 4 is implemented), 
+3. cosine collection rebuild when convenient (see Fix 3).
 
 ---
 
@@ -221,9 +227,6 @@ while ($true) {
 
 #### Step 5 - Chat UI (optional)
 - Small Streamlit or Gradio page calling the API (streaming + sources panel). No LangChain needed.
-
----
-
 
 ---
 

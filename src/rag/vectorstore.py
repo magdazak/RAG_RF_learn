@@ -103,6 +103,23 @@ _STOPWORDS = {
 MAX_LEXICAL_HITS = 6
 RRF_K = 60  # 'reciprocal rank fusion constant' - smoothing value for merging two ranked lists: a hit at rank r scores 1/(RRF_K + r). Higher = ranks matter less.
 
+# Deterministic query expansion for the lexical name match: a question word also matches keyword
+# names containing any word of its group (e.g. "restart" finds "Stop ..." / "Start ..." keywords).
+_SYNONYM_GROUPS = [
+    {"restart", "restarts", "restarting", "reboot", "stop", "start"},
+    {"stop", "stops", "stopping", "shutdown", "halt"},
+    {"start", "starts", "starting", "launch"},
+]
+
+
+def _expand_word(word: str) -> set:
+    """Return the word plus its synonyms (union of every group containing it)."""
+    expanded = {word}
+    for group in _SYNONYM_GROUPS:
+        if word in group:
+            expanded |= group
+    return expanded
+
 
 _RF_TYPES = {"keyword", "testcase", "locator", "python_keyword"}
 
@@ -166,8 +183,10 @@ def _lexical_name_matches(collection, query_text: str, where, where_document) ->
             # 1) the whole name appears in the question (e.g. "...needed for 'Stop Net' keyword?")
             name_norm = " ".join(name_words)
             phrase = len(name_norm) >= 5 and f" {name_norm} " in padded_query
-            # 2) every meaningful question word is part of the name (needs >= 2 words)
-            all_words = len(words) >= 2 and all(any(w in n for n in name_words) for w in words)
+            # 2) every meaningful question word (or one of its synonyms) is part of the name (needs >= 2 words)
+            all_words = len(words) >= 2 and all(
+                any(s in n for s in _expand_word(w) for n in name_words) for w in words
+            )
             if phrase or all_words:
                 hits.append((0 if phrase else 1, len(name_words), cid, meta))
         if len(data["ids"]) < page:
